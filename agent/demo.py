@@ -1,5 +1,7 @@
+import ast
 from pathlib import Path
 
+from agent.llm import chat
 from agent.tools import read_file, run_tests, write_file
 
 
@@ -28,13 +30,55 @@ def main():
     print(original)
 
     # 3、准备修复后的代码
-    fixed_code = '''def average(numbers: list[float]) -> float:
-        """计算平均值；空列表返回 0.0。"""
-        if not numbers:
-            return 0.0
+    # 读取测试，向模型提供预期行为
+    test_code = read_file(sandbox_dir, "test_calculator.py")
 
-        return sum(numbers) / len(numbers)
-    '''
+    prompt = f"""
+    你是一名 Python 开发者，请修复 calculator.py 中的缺陷。
+
+    要求：
+    1. average 计算平均值，空列表返回 0.0。
+    2. 保留函数名称和参数，不修改测试。
+    3. 只返回 calculator.py 修复后的完整 Python 源码。
+    4. 不要解释，不要使用 Markdown 代码块。
+
+    当前源码：
+    <source>
+    {original}
+    </source>
+
+    测试代码：
+    <tests>
+    {test_code}
+    </tests>
+
+    测试运行结果：
+    <test_output>
+    {before["stdout"]}
+    {before["stderr"]}
+    </test_output>
+    """
+
+    print("正在请求模型生成修复代码……")
+    fixed_code = chat(prompt).strip()
+
+    # 兼容模型仍然返回 Markdown 代码块的情况
+    lines = fixed_code.splitlines()
+    if (
+            len(lines) >= 2
+            and lines[0].strip() in ("```python", "```")
+            and lines[-1].strip() == "```"
+    ):
+        fixed_code = "\n".join(lines[1:-1])
+
+    if not fixed_code.strip():
+        raise ValueError("模型返回的代码为空")
+
+    # 只检查语法，不执行代码；语法错误时停止，不修改文件
+    ast.parse(fixed_code, filename="calculator.py")
+
+    print("模型生成的代码：")
+    print(fixed_code)
 
     # 4、写入修复, 并运行测试
     keep_changes = False
@@ -47,8 +91,8 @@ def main():
         print(after["stderr"])
 
         keep_changes = (
-            not after["timed_out"]
-            and after["exit_code"] == 0
+                not after["timed_out"]
+                and after["exit_code"] == 0
         )
 
     finally:
