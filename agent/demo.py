@@ -3,48 +3,38 @@ from pathlib import Path
 
 from agent.llm import chat
 from agent.tools import read_file, run_tests, write_file
+from difflib import unified_diff
 
 
-def main():
-    sandbox_dir = Path(__file__).resolve().parent.parent / "sandbox"
-
-    # report = run_tests(sandbox_dir)
-    # print("测试退出码：", report["exit_code"])
-    # print(report["stderr"])
-    #
-    # print("待修复的代码")
-    # print(read_file(sandbox_dir, "calculator.py"))
-
-    # 1、运行测试, 确认当前存在的问题
-    before = run_tests(sandbox_dir)
-    print("修复前退出码：", before["exit_code"])
-    print(before["stderr"])
-
-    if before["timed_out"]:
-        print("测试超时, 停止修复")
-        return
-
-    # 2、读取原始代码
-    original = read_file(sandbox_dir, "calculator.py")
-    print("原始代码：")
-    print(original)
-
-    # 3、准备修复后的代码
-    # 读取测试，向模型提供预期行为
-    test_code = read_file(sandbox_dir, "test_calculator.py")
-
+def generate_fix(
+        source: str,
+        test_code: str,
+        test_output: str,
+        filename: str,
+        task: str,
+) -> str:
+    """
+    :param source:
+    :param test_code:
+    :param test_output:
+    :param filename: 要修复的文件名
+    :param task: 预期行为或缺陷描述
+    :return:
+    """
     prompt = f"""
-    你是一名 Python 开发者，请修复 calculator.py 中的缺陷。
+    你是一名 Python 开发者，请修复 {filename} 中的缺陷。
 
-    要求：
-    1. average 计算平均值，空列表返回 0.0。
-    2. 保留函数名称和参数，不修改测试。
-    3. 只返回 calculator.py 修复后的完整 Python 源码。
-    4. 不要解释，不要使用 Markdown 代码块。
+    任务要求：
+    {task}
+
+    约束：
+    1. 保留对外使用的函数名称和参数，不修改测试。
+    2. 只返回 {filename} 修复后的完整 Python 源码。
+    3. 不要解释，不要使用 Markdown 代码块。
 
     当前源码：
     <source>
-    {original}
+    {source}
     </source>
 
     测试代码：
@@ -54,8 +44,7 @@ def main():
 
     测试运行结果：
     <test_output>
-    {before["stdout"]}
-    {before["stderr"]}
+    {test_output}
     </test_output>
     """
 
@@ -75,33 +64,93 @@ def main():
         raise ValueError("模型返回的代码为空")
 
     # 只检查语法，不执行代码；语法错误时停止，不修改文件
-    ast.parse(fixed_code, filename="calculator.py")
+    ast.parse(fixed_code, filename=filename)
 
     print("模型生成的代码：")
     print(fixed_code)
 
-    # 4、写入修复, 并运行测试
+    return fixed_code
+
+
+def main(
+        workdir: Path | None = None,
+        source_file: str = "calculator.py",
+        test_file: str = "test_calculator.py",
+        task: str = "average 计算平均值, 空列表返回 0.0。",
+        max_attempts: int = 3,
+):
+    if workdir is None:
+        sandbox_dir = Path(__file__).resolve().parent.parent / "sandbox"
+    else:
+        sandbox_dir = workdir
+
+    report = run_tests(sandbox_dir)
+    print("初始测试结果")
+    print(report["stderr"])
+
+    if report["timed_out"]:
+        print("测试超时, 停止修复")
+        return
+
+    if report["exit_code"] == 0:
+        print("测试已全部通过, 无需修复")
+        return
+
+    original = read_file(sandbox_dir, source_file)
+    test_code = read_file(sandbox_dir, test_file)
+
+    current_source = original
     keep_changes = False
 
     try:
-        write_file(sandbox_dir, "calculator.py", fixed_code)
+        for attempt in range(1, max_attempts + 1):
+            print(f"\n===== 第 {attempt} 轮修复 =====")
 
-        after = run_tests(sandbox_dir)
-        print("修复后退出码：", after["exit_code"])
-        print(after["stderr"])
+            fixed_code = generate_fix(
+                source=current_source,
+                test_code=test_code,
+                test_output=report["stdout"] + "\n" + report["stderr"],
+                filename=source_file,
+                task=task,
+            )
 
-        keep_changes = (
-                not after["timed_out"]
-                and after["exit_code"] == 0
-        )
+            changes = unified_diff(
+                current_source.splitlines(),
+                fixed_code.splitlines(),
+                fromfile=f"修改前/{source_file}",
+                tofile=f"修改后/{source_file}",
+                lineterm="",
+            )
+
+            print("本轮代码差异：")
+            print("\n".join(changes))
+
+            write_file(sandbox_dir, source_file, fixed_code)
+
+            report = run_tests(sandbox_dir)
+            print(report["stderr"])
+
+            if report["timed_out"]:
+                print("测试超时，停止重试")
+                break
+
+            if report["exit_code"] == 0:
+                keep_changes = True
+                print("测试全部通过，保留修改")
+                break
+
+            # 下一轮使用本轮代码，以及对应的新测试结果
+            current_source = fixed_code
+
+            if attempt < max_attempts:
+                print("测试未通过，准备下一轮修复")
+            else:
+                print("已达到最大修复次数")
 
     finally:
         if not keep_changes:
-            write_file(sandbox_dir, "calculator.py", original)
-            print("修复未通过验证, 已恢复原代码")
-
-    if keep_changes:
-        print("修复通过, 保留修改")
+            write_file(sandbox_dir, source_file, original)
+            print("修复未成功，已恢复最初代码")
 
 
 if __name__ == '__main__':

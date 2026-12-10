@@ -9,7 +9,7 @@ def chat(message: str) -> str:
     url = "http://127.0.0.1:8230/v1/messages"
 
     payload = {
-        "model": "deepseek-v4-flash",
+        "model": "deepseek-flash",
         "max_tokens": 1024,
         "messages": [
             {"role": "user", "content": message},
