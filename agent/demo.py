@@ -42,7 +42,7 @@ def generate_fix(
     {test_code}
     </tests>
 
-    测试运行结果：
+    测试或语法检查结果：：
     <test_output>
     {test_output}
     </test_output>
@@ -63,7 +63,7 @@ def generate_fix(
     if not fixed_code.strip():
         raise ValueError("模型返回的代码为空")
 
-    # 只检查语法，不执行代码；语法错误时停止，不修改文件
+    # 检查语法；失败时抛出 SyntaxError，由调用方决定是否重试
     ast.parse(fixed_code, filename=filename)
 
     print("模型生成的代码：")
@@ -79,6 +79,9 @@ def main(
         task: str = "average 计算平均值, 空列表返回 0.0。",
         max_attempts: int = 3,
 ):
+    if max_attempts < 1:
+        raise ValueError("max_attempts 必须大于等于 1")
+
     if workdir is None:
         sandbox_dir = Path(__file__).resolve().parent.parent / "sandbox"
     else:
@@ -90,29 +93,72 @@ def main(
 
     if report["timed_out"]:
         print("测试超时, 停止修复")
-        return
+        return {
+            "status": "timed_out",
+            "attempts": 0,
+            "source_file": source_file,
+            "history": [],
+        }
 
     if report["exit_code"] == 0:
         print("测试已全部通过, 无需修复")
-        return
+        return {
+            "status": "already_passed",
+            "attempts": 0,
+            "source_file": source_file,
+            "history": [],
+        }
 
     original = read_file(sandbox_dir, source_file)
     test_code = read_file(sandbox_dir, test_file)
 
     current_source = original
     keep_changes = False
+    attempts = 0
+    history = []
+    feedback = report["stdout"] + "\n" + report["stderr"]
 
     try:
         for attempt in range(1, max_attempts + 1):
+            attempts = attempt
             print(f"\n===== 第 {attempt} 轮修复 =====")
+            try:
+                fixed_code = generate_fix(
+                    source=current_source,
+                    test_code=test_code,
+                    test_output=feedback,
+                    filename=source_file,
+                    task=task,
+                )
+            except SyntaxError as error:
+                feedback = (
+                    "上一轮生成的代码未通过 Python 语法检查。\n"
+                    f"错误：{error}\n"
+                    f"出错行：{error.text or ''}\n"
+                    "代码尚未写入, 请重新生成完整、语法正确的源码。"
+                )
 
-            fixed_code = generate_fix(
-                source=current_source,
-                test_code=test_code,
-                test_output=report["stdout"] + "\n" + report["stderr"],
-                filename=source_file,
-                task=task,
-            )
+                history.append(
+                    {
+                        "attempt": attempt,
+                        "exit_code": None,
+                        "timed_out": False,
+                        "diff": "",
+                        "error": {
+                            "type": "SyntaxError",
+                            "message": str(error),
+                        },
+                    }
+                )
+
+                print(feedback)
+
+                if attempt < max_attempts:
+                    print("准备下一轮修复")
+                else:
+                    print("已达到最大修复次数")
+
+                continue
 
             changes = unified_diff(
                 current_source.splitlines(),
@@ -122,13 +168,24 @@ def main(
                 lineterm="",
             )
 
+            diff_text = "\n".join(changes)
+
             print("本轮代码差异：")
-            print("\n".join(changes))
+            print(diff_text)
 
             write_file(sandbox_dir, source_file, fixed_code)
 
             report = run_tests(sandbox_dir)
             print(report["stderr"])
+
+            history.append(
+                {
+                    "attempt": attempt,
+                    "exit_code": report["exit_code"],
+                    "timed_out": report["timed_out"],
+                    "diff": diff_text,
+                }
+            )
 
             if report["timed_out"]:
                 print("测试超时，停止重试")
@@ -142,6 +199,8 @@ def main(
             # 下一轮使用本轮代码，以及对应的新测试结果
             current_source = fixed_code
 
+            feedback = report["stdout"] + "\n" + report["stderr"]
+
             if attempt < max_attempts:
                 print("测试未通过，准备下一轮修复")
             else:
@@ -151,6 +210,20 @@ def main(
         if not keep_changes:
             write_file(sandbox_dir, source_file, original)
             print("修复未成功，已恢复最初代码")
+
+    if keep_changes:
+        status = "repaired"
+    elif report["timed_out"]:
+        status = "timed_out"
+    else:
+        status = "failed"
+
+    return {
+        "status": status,
+        "attempts": attempts,
+        "source_file": source_file,
+        "history": history,
+    }
 
 
 if __name__ == '__main__':

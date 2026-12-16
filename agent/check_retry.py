@@ -21,7 +21,7 @@ CORRECT = """def average(numbers: list[float]) -> float:
 
 
 def check_case(
-        responses: list[str],
+        responses: list[str | Exception],
         expected_code: str,
         expected_calls: int,
         max_attempts: int = 3,
@@ -66,7 +66,6 @@ if __name__ == '__main__':
         expected_calls=2,
     )
     print("验证通过：第二轮修复成功！")
-
     check_case(
         responses=[WRONG, WRONG, WRONG],
         expected_code=BUGGY,
@@ -81,3 +80,24 @@ if __name__ == '__main__':
         max_attempts=1,
     )
     print("验证通过：限制一轮时停止并恢复原代码")
+
+    check_case(
+        responses=[
+            SyntaxError("模拟模型生成代码时漏写冒号"),
+            CORRECT,
+        ],
+        expected_code=CORRECT,
+        expected_calls=2,
+    )
+    print("验证通过：语法错误后重试成功")
+
+    check_case(
+        responses=[
+            SyntaxError("第一次语法错误"),
+            SyntaxError("第二次语法错误"),
+            SyntaxError("第三次语法错误"),
+        ],
+        expected_code=BUGGY,
+        expected_calls=3,
+    )
+    print("验证通过：连续语法错误后恢复原代码")
